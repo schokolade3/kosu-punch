@@ -76,6 +76,9 @@ R_IN, R_OUT = 96, 114
 
 UNSET = ''              # 社員・案件が未設定のときの値。集計側でも空文字で通す
 NAME_UNSET = '未設定'
+GUEST_ID = 'guest'      # 未登録カードの持ち主。人ごとに分けず1つにまとめる
+GUEST_NAME = 'ゲスト'
+ASSIGN_WINDOW = 8       # 未登録カードのあと、登録メニューに入れる猶予(秒)
 
 KIND_JA = {'employee': '社員', 'project': '案件', 'process': '工程', 'break': '休憩'}
 KIND_COLOR = {'employee': BLUE, 'project': PURPLE, 'process': GREEN, 'break': AMBER}
@@ -331,12 +334,32 @@ def ap_password():
 
 
 def wifi_scan():
-    """周囲の SSID を電波の強い順に返す。"""
+    """周囲の SSID を電波の強い順に返す。
+
+    先に disconnect() しておくこと。保存済み SSID が存在しないと
+    ドライバが再接続を試み続け、その間 scan() が空を返す。
+    つまり「接続先を間違えたときほど一覧が出ない」ことになる。
+    """
     w = network.WLAN(network.STA_IF)
     w.active(True)
-    best = {}
     try:
-        for n in w.scan():
+        w.disconnect()
+    except Exception:
+        pass
+    time.sleep(2)
+    best = {}
+    nets = []
+    for attempt in range(3):
+        try:
+            nets = w.scan()
+        except Exception as e:
+            print('scan failed:', e)
+            nets = []
+        if nets:
+            break
+        time.sleep(2)
+    try:
+        for n in nets:
             try:
                 ssid = n[0].decode('utf-8')
             except Exception:
@@ -346,7 +369,7 @@ def wifi_scan():
             if ssid not in best or n[3] > best[ssid]:
                 best[ssid] = n[3]
     except Exception as e:
-        print('scan failed:', e)
+        print('scan parse failed:', e)
     return sorted(best.keys(), key=lambda k: -best[k])
 
 
@@ -612,6 +635,7 @@ class App:
         self.pending_uid = None
         self.sel = 0
         self.sel_kind = None
+        self.assign_until = 0
         self.msg_at = 0
         self.wifi_retry_at = 0     # 次に接続を試す時刻
         self.unsent = 0        # 未送信件数。毎フレーム数え直さない
@@ -641,6 +665,8 @@ class App:
         return ident or '-'
 
     def emp_name(self, i):
+        if i == GUEST_ID:
+            return GUEST_NAME
         return self.name_of('employee', i) if i else NAME_UNSET
 
     def proj_name(self, i):
@@ -716,6 +742,14 @@ class App:
         now = time.time()
         if now < self.wifi_retry_at:
             return
+        # まだ試行中なら邪魔しない。重ねて connect すると
+        # 「Wifi Internal State Error」になって、かえって繋がらなくなる
+        try:
+            if w.status() == getattr(network, 'STAT_CONNECTING', 1001):
+                self.wifi_retry_at = now + 10
+                return
+        except Exception:
+            pass
         self.wifi_retry_at = now + 30
         try:
             nvs = esp32.NVS('uiflow')
@@ -723,6 +757,10 @@ class App:
             if not ssid:
                 return
             w.active(True)
+            try:
+                w.disconnect()
+            except Exception:
+                pass
             w.connect(ssid, nvs.get_str('pswd0'))   # 待たずに次のtickで確認する
         except Exception as e:
             print('wifi retry:', e)
@@ -840,11 +878,19 @@ class App:
 
     # ---------------- 未登録カード ----------------
     def on_unknown(self, uid):
-        beep(320)
+        """未登録カードでも作業を止めない。ゲストとして記録し、
+        登録したいときだけ直後にボタンを押してもらう。
+
+        本体からは、そのカードが社員用か工程用かを判別できない。
+        全部ゲストにすると新しい工程・案件カードを本体で登録できなくなるので、
+        既定をゲストにしつつ、猶予時間内のボタン押しで登録メニューに入る。"""
         self.pending_uid = uid
-        self.mode = 'assign_kind'
-        self.sel = 0
-        self.say('未登録カード', RED)
+        self.assign_until = time.time() + ASSIGN_WINDOW
+        self.set_employee(GUEST_ID)          # 進行中の未設定作業も引き取る
+        beep(440, 70)
+        time.sleep_ms(110)
+        beep(440, 70)
+        self.say('ゲスト 押して登録', AMBER)
 
     def assign(self, kind, ident, name):
         self.cards[self.pending_uid] = {'kind': kind, 'id': ident, 'name': name}
@@ -855,6 +901,7 @@ class App:
                       'refId': ident or '', 'name': name, 'src': 'dial'})
         self.unsent += 1
         self.pending_uid = None
+        self.assign_until = 0
         self.mode = 'run'
         beep(880); self.say('登録: ' + name, GREEN)
 
@@ -1238,7 +1285,12 @@ def main():
                 else:
                     a.assign(a.sel_kind, ident, name)
                 scr.wipe()
+            elif a.pending_uid and time.time() < a.assign_until:
+                a.mode = 'assign_kind'   # ゲストで記録済みだが、ちゃんと登録する
+                a.sel = 0
+                scr.wipe()
             else:
+                a.pending_uid = None
                 a.say('同期中…'); draw_run(a, scr)
                 a.fetch_master()      # スマホ側で登録したカードを取り込む
                 a.sync(silent=False)  # こちらの打刻とカードを送る
