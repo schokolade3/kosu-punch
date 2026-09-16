@@ -55,6 +55,7 @@ CFG_PATH   = '/flash/kosu_cfg.json'
 CARDS_PATH = '/flash/kosu_cards.json'
 STATE_PATH = '/flash/kosu_state.json'
 QUEUE_PATH = '/flash/kosu_queue.jsonl'
+WIFI_PATH  = '/flash/kosu_wifi.json'   # 一度繋がった接続先のパスワード
 
 TZ = 9 * 3600            # JST。表示にだけ使う。保存と送信は UTC
 POLL_MS = 120            # RFID ポーリング間隔
@@ -291,25 +292,106 @@ def gas_post(url, payload):
 
 
 # ------------------------------------------------------------ ネットワーク
-def wifi_connect(timeout=20):
+#
+# いま使う1件は NVS(ssid0/pswd0)。起動時はまずこれを試す。
+# 過去に繋がった分は WIFI_PATH に新しい順で残す。保存済みの接続先を
+# 選び直したときはパスワードを聞かず、そのまま繋ぐ。
+MAX_KNOWN = 8
+
+
+def wifi_known():
+    """[[ssid, pw], ...] 最後に繋がったものが先頭。"""
+    out = []
+    v = jload(WIFI_PATH, [])
+    if isinstance(v, list):
+        for it in v:
+            try:
+                if it[0]:
+                    out.append([it[0], it[1]])
+            except Exception:
+                pass
+    return out
+
+
+def wifi_password(ssid):
+    for s, pw in wifi_known():
+        if s == ssid:
+            return pw
+    return None
+
+
+def wifi_remember(ssid, pw):
+    """繋がった接続先を覚える。次からパスワードを入れ直さなくていい。"""
+    if not ssid:
+        return
+    ks = [x for x in wifi_known() if x[0] != ssid]
+    ks.insert(0, [ssid, pw])
+    jsave(WIFI_PATH, ks[:MAX_KNOWN])
+
+
+def wifi_store_current(ssid, pw):
+    """次の起動でまずここに繋ぐ。"""
+    try:
+        nvs = esp32.NVS('uiflow')
+        nvs.set_str('ssid0', ssid)
+        nvs.set_str('pswd0', pw)
+        nvs.commit()
+    except Exception as e:
+        print('nvs save:', e)
+
+
+def wifi_current():
+    try:
+        nvs = esp32.NVS('uiflow')
+        return nvs.get_str('ssid0'), nvs.get_str('pswd0')
+    except Exception:
+        return '', ''
+
+
+def wifi_try(w, ssid, pw, timeout):
+    """繋がったら覚えて True。重ねて connect すると
+    「Wifi Internal State Error」になるので、先に必ず切る。"""
+    try:
+        w.disconnect()
+    except Exception:
+        pass
+    try:
+        w.connect(ssid, pw)
+    except Exception as e:
+        print('connect failed:', ssid, e)
+        return False
+    t0 = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), t0) < timeout * 1000:
+        if w.isconnected():
+            wifi_remember(ssid, pw)
+            return True
+        time.sleep_ms(200)
+    return False
+
+
+def wifi_connect(timeout=20, roam=False):
+    """roam=True なら、保存済みの別の接続先が見えていればそちらに繋ぐ。
+    スキャンで数秒止まるので、起動時と復帰時だけ True にすること。"""
     w = network.WLAN(network.STA_IF)
     w.active(True)
     if w.isconnected():
         return True
-    try:
-        nvs = esp32.NVS('uiflow')
-        ssid = nvs.get_str('ssid0')
-        pw = nvs.get_str('pswd0')
-    except Exception:
+    ssid, pw = wifi_current()
+    if ssid and wifi_try(w, ssid, pw, timeout):
+        return True
+    if not roam:
         return False
-    if not ssid:
+    ks = [x for x in wifi_known() if x[0] != ssid]
+    if not ks:
         return False
-    w.connect(ssid, pw)
-    t0 = time.ticks_ms()
-    while time.ticks_diff(time.ticks_ms(), t0) < timeout * 1000:
-        if w.isconnected():
+    near = wifi_scan()
+    for s, p in ks:
+        if s not in near:
+            continue
+        print('wifi roam ->', s)
+        if wifi_try(w, s, p, 12):
+            wifi_store_current(s, p)
             return True
-        time.sleep_ms(200)
     return False
 
 
@@ -428,7 +510,7 @@ def _form(body):
     return d
 
 
-def wifi_portal(scr, ssid):
+def wifi_portal(scr, ssid, msg=''):
     """AP を立ててパスワード入力を待つ。保存できたら True。"""
     pw_ap = ap_password()
     ap = network.WLAN(network.AP_IF)
@@ -483,10 +565,8 @@ def wifi_portal(scr, ssid):
                 new_ssid = f.get('s', '').strip()
                 new_pw = f.get('p', '')
                 if new_ssid:
-                    nvs = esp32.NVS('uiflow')
-                    nvs.set_str('ssid0', new_ssid)
-                    nvs.set_str('pswd0', new_pw)
-                    nvs.commit()
+                    wifi_store_current(new_ssid, new_pw)
+                    wifi_remember(new_ssid, new_pw)
                     saved = True
                     html = ('<!DOCTYPE html><meta charset="utf-8">'
                             '<body style="font-family:system-ui;padding:24px">'
@@ -495,7 +575,7 @@ def wifi_portal(scr, ssid):
                 else:
                     html = _page(ssid, 'SSID が空です')
             else:
-                html = _page(ssid)
+                html = _page(ssid, msg)
             b = html.encode('utf-8')
             cl.send(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n'
                     b'Content-Length: ' + str(len(b)).encode() + b'\r\nConnection: close\r\n\r\n')
@@ -638,6 +718,7 @@ class App:
         self.assign_until = 0
         self.msg_at = 0
         self.wifi_retry_at = 0     # 次に接続を試す時刻
+        self.wifi_fails = 0       # 連続失敗回数。乗り換え判断に使う
         self.unsent = 0        # 未送信件数。毎フレーム数え直さない
 
     # ---------------- 保存 ----------------
@@ -733,6 +814,9 @@ class App:
             if w.isconnected():
                 if not self.online:
                     self.online = True
+                    self.wifi_fails = 0
+                    ssid, pw = wifi_current()
+                    wifi_remember(ssid, pw)
                     self.say('接続しました', GREEN)
                     self.fetch_master()
                 return
@@ -751,17 +835,31 @@ class App:
         except Exception:
             pass
         self.wifi_retry_at = now + 30
+        self.wifi_fails += 1
+        ssid, pw = wifi_current()
+        # 何度も駄目なら、覚えている別の接続先を探す。スキャンで数秒止まるので
+        # 打刻の直後は避ける
+        idle = time.ticks_diff(time.ticks_ms(), self.last_ts) > 20000
+        if self.wifi_fails % 10 == 0 and len(wifi_known()) > 1 and idle:
+            near = wifi_scan()
+            for s2, p2 in wifi_known():
+                if s2 == ssid or s2 not in near:
+                    continue
+                print('wifi roam ->', s2)
+                if wifi_try(w, s2, p2, 12):
+                    wifi_store_current(s2, p2)
+                    self.wifi_fails = 0
+                    return
+            return
+        if not ssid:
+            return
         try:
-            nvs = esp32.NVS('uiflow')
-            ssid = nvs.get_str('ssid0')
-            if not ssid:
-                return
             w.active(True)
             try:
                 w.disconnect()
             except Exception:
                 pass
-            w.connect(ssid, nvs.get_str('pswd0'))   # 待たずに次のtickで確認する
+            w.connect(ssid, pw)   # 待たずに次のtickで確認する
         except Exception as e:
             print('wifi retry:', e)
 
@@ -1094,7 +1192,8 @@ def draw_menu(app, scr, title, choices):
 
 
 def wifi_setup(a, scr):
-    """SSID を本体で選び、パスワードはスマホから入れてもらう。"""
+    """SSID を本体で選ぶ。初めての接続先だけスマホからパスワードを入れる。
+    一度繋がった接続先は覚えてあるので、選ぶだけで繋がる。"""
     scr.wipe(); scr.ring(BLUE)
     scr.line(1, 'Wi-Fi設定', GREY)
     scr.line(2, 'さがし中', WHITE)
@@ -1103,6 +1202,12 @@ def wifi_setup(a, scr):
         scr.line(2, '見つからない', RED)
         time.sleep(2)
         return False
+    known = {}
+    for ssid, pw in wifi_known():
+        known[ssid] = pw
+    # 覚えている接続先を先に出す。選ぶだけで繋がるので迷わせない
+    nets = ([x for x in nets if x in known] +
+            [x for x in nets if x not in known])
     nets = nets[:20] + ['やめる']
 
     sel = 0
@@ -1116,9 +1221,9 @@ def wifi_setup(a, scr):
         i = sel % n
         scr.line(0, '%d件' % (n - 1), GREY, FONT_S, 14)
         scr.line(1, '接続先を選ぶ', GREY)
-        scr.line(2, nets[i], WHITE)
+        scr.line(2, nets[i], GREEN if nets[i] in known else WHITE)
         scr.line(3, nets[(i + 1) % n], GREY)
-        scr.line(4, '押して決定', GREY)
+        scr.line(4, '記憶済' if nets[i] in known else '押して決定', GREY)
 
         if a.rotary:
             try:
@@ -1141,7 +1246,33 @@ def wifi_setup(a, scr):
             if chosen == 'やめる':
                 scr.wipe()
                 return False
-            if wifi_portal(scr, chosen):
+
+            msg = ''
+            if chosen in known:
+                # 覚えているパスワードでそのまま繋ぐ
+                scr.wipe(); scr.ring(BLUE)
+                scr.line(1, chosen[:14], GREY)
+                scr.line(2, '接続中', WHITE)
+                w = network.WLAN(network.STA_IF)
+                w.active(True)
+                if wifi_try(w, chosen, known[chosen], 15):
+                    wifi_store_current(chosen, known[chosen])
+                    a.online = True
+                    a.wifi_retry_at = 0
+                    scr.ring(GREEN)
+                    scr.line(2, '接続しました', GREEN)
+                    beep(1200, 120)
+                    a.fetch_master()
+                    time.sleep(2)
+                    scr.wipe()
+                    return True
+                # パスワードが変わったのだろう。入れ直してもらう
+                scr.line(2, 'つながらない', RED)
+                scr.line(3, '入力し直し', GREY)
+                time.sleep(2)
+                msg = '保存したパスワードでは繋がりませんでした'
+
+            if wifi_portal(scr, chosen, msg):
                 scr.wipe(); scr.ring(GREEN)
                 scr.line(2, '保存しました', GREEN)
                 scr.line(3, '再起動します', GREY)
@@ -1167,7 +1298,7 @@ def boot():
 
     # --- 通信を先に済ませる。画面はまだ立ち上げない ---
     print('connecting wifi ...')
-    if wifi_connect(20):
+    if wifi_connect(20, True):
         a.online = True
         hp('wifi')
         a.fetch_master()          # ここで HTTP の Date から時計も合う
