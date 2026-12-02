@@ -48,6 +48,9 @@
   .row button,.row .btn{flex:1; min-width:44%; padding:12px; background:#fff;
     border:1px solid var(--line); color:var(--ink); font-size:14px; text-align:center; text-decoration:none}
   .row button.on{border-color:var(--work); color:var(--work); font-weight:600}
+  .kinds{margin-top:0}
+  .kinds button{min-width:0; padding:11px 2px; font-size:14px}
+  .kinds button.on{background:var(--work); border-color:var(--work); color:#fff}
 
   section{background:var(--card); border:1px solid var(--line); border-radius:12px;
           padding:14px; margin-top:14px}
@@ -145,15 +148,13 @@
 
     <section id="manualSec" style="display:none">
       <h2>カードなしで打刻</h2>
-      <div class="inline">
-        <select id="mKind">
-          <option value="process">工程</option>
-          <option value="employee">社員</option>
-          <option value="project">案件</option>
-          <option value="break">休憩</option>
-        </select>
-        <select id="mRef" style="flex:1; min-width:9em"></select>
+      <div class="row kinds" id="mKind" data-k="process">
+        <button data-k="process" class="on">工程</button>
+        <button data-k="employee">社員</button>
+        <button data-k="project">案件</button>
+        <button data-k="break">休憩</button>
       </div>
+      <div class="inline"><select id="mRef" style="flex:1"></select></div>
       <button class="save" id="mNow">今すぐ打刻</button>
       <div class="inline">
         <input type="datetime-local" id="mTs" style="flex:1; min-width:11em">
@@ -205,15 +206,13 @@
       <h2>打刻の修正</h2>
       <div class="inline"><input type="date" id="logDate"><button id="logShow">この日を表示</button></div>
       <table id="logTable"></table>
-      <div class="inline">
-        <select id="aKind">
-          <option value="process">工程</option>
-          <option value="employee">社員</option>
-          <option value="project">案件</option>
-          <option value="break">休憩</option>
-        </select>
-        <select id="aRef" style="flex:1; min-width:9em"></select>
+      <div class="row kinds" id="aKind" data-k="process">
+        <button data-k="process" class="on">工程</button>
+        <button data-k="employee">社員</button>
+        <button data-k="project">案件</button>
+        <button data-k="break">休憩</button>
       </div>
+      <div class="inline"><select id="aRef" style="flex:1"></select></div>
       <div class="inline">
         <input type="datetime-local" id="addTs" style="flex:1; min-width:11em">
         <button id="addBtn">この時刻に追加</button>
@@ -531,23 +530,32 @@ function refOptions(kind){
   return ent.map(id => `<option value="${esc(id)}">${esc(name(id))}</option>`).join('');
 }
 
+/* 種別は select だと「何を打刻するか選べる」ことに気づきにくいので、
+   4つのボタンを並べて、選んでいるものを塗って示す */
+const kindOf = kindId => $(kindId).dataset.k;
+
 /* 選択は描画ごとに作り直すので、種別ごとに覚えておかないと毎回先頭に戻る */
 const pickSel = {};
 function renderPick(kindId, refId){
-  const k = $(kindId).value, el = $(refId);
+  const k = kindOf(kindId), el = $(refId);
   el.innerHTML = refOptions(k);
   const key = kindId + ':' + k, keep = pickSel[key];
   if(keep && el.querySelector(`option[value="${keep}"]`)) el.value = keep;
   el.disabled = (k === 'break');
 }
 function bindPick(kindId, refId){
-  $(kindId).onchange = () => renderPick(kindId, refId);
-  $(refId).onchange = () => { pickSel[kindId + ':' + $(kindId).value] = $(refId).value; };
+  const box = $(kindId), bs = [...box.querySelectorAll('button')];
+  bs.forEach(b => b.onclick = () => {
+    box.dataset.k = b.dataset.k;
+    bs.forEach(x => x.classList.toggle('on', x === b));
+    renderPick(kindId, refId);
+  });
+  $(refId).onchange = () => { pickSel[kindId + ':' + kindOf(kindId)] = $(refId).value; };
 }
 
 /* out を渡すと、結果メッセージをそこに出す(記録タブからの追加用) */
 function doManual(kindId, refId, ts, out){
-  const kind = $(kindId).value;
+  const kind = kindOf(kindId);
   const ref = kind === 'break' ? null : $(refId).value;
   msgTo = out || 'msg';
   try{
@@ -1073,7 +1081,7 @@ $('impFile').onchange = async e => {
 };
 
 /* ================= 起動 ================= */
-const APP_VERSION = 'v8';   // sw.js の const C と揃えること
+const APP_VERSION = 'v9';   // sw.js の const C と揃えること
 $('storeInfo').textContent = APP_VERSION + ' · ' + (persistent() ? '端末内に保存' : '保存できない環境');
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 $('logDate').value = dkey(Date.now());
