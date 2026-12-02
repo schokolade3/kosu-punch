@@ -39,6 +39,7 @@
 
   #msg{margin:12px 2px; min-height:22px; font-size:15px; color:var(--sub)}
   #msg.ok{color:var(--work)} #msg.err{color:var(--err)}
+  .m2.ok{color:var(--work)} .m2.err{color:var(--err)}
 
   button,.btn{font:inherit; border:0; border-radius:12px; cursor:pointer}
   #scanBtn{width:100%; padding:20px; font-size:19px; font-weight:700; background:var(--ink); color:#fff}
@@ -145,10 +146,21 @@
     <section id="manualSec" style="display:none">
       <h2>カードなしで打刻</h2>
       <div class="inline">
-        <select id="mCard"></select>
-        <button id="mNow">今すぐ打刻</button>
+        <select id="mKind">
+          <option value="process">工程</option>
+          <option value="employee">社員</option>
+          <option value="project">案件</option>
+          <option value="break">休憩</option>
+        </select>
+        <select id="mRef" style="flex:1; min-width:9em"></select>
       </div>
-      <div class="note">カードを持っていない時や打刻を忘れた時に使います。過去の時刻を入れるときは「記録」タブから追加してください。</div>
+      <button class="save" id="mNow">今すぐ打刻</button>
+      <div class="inline">
+        <input type="datetime-local" id="mTs" style="flex:1; min-width:11em">
+        <button id="mAt">この時刻で打刻</button>
+      </div>
+      <div class="note">カードを持っていない時や、打刻を忘れた時に使います。カードをかざしたときと同じ扱いで記録され、同期もされます。
+        工程は、同じ工程をもう一度打刻すると終了になります。選べるものがないときは「マスタ」タブで追加してください。</div>
     </section>
 
     <section><h2>作業中の人</h2><div id="whoNow"></div></section>
@@ -194,10 +206,19 @@
       <div class="inline"><input type="date" id="logDate"><button id="logShow">この日を表示</button></div>
       <table id="logTable"></table>
       <div class="inline">
-        <select id="addCard"></select>
-        <input type="datetime-local" id="addTs">
+        <select id="aKind">
+          <option value="process">工程</option>
+          <option value="employee">社員</option>
+          <option value="project">案件</option>
+          <option value="break">休憩</option>
+        </select>
+        <select id="aRef" style="flex:1; min-width:9em"></select>
+      </div>
+      <div class="inline">
+        <input type="datetime-local" id="addTs" style="flex:1; min-width:11em">
         <button id="addBtn">この時刻に追加</button>
       </div>
+      <div class="note m2" id="addMsg"></div>
       <div class="note">工程・休憩の追加は、その時刻に有効だった社員・案件で記録されます。</div>
     </section>
   </div>
@@ -404,7 +425,14 @@ function context(ts = Infinity){
 function beep(f){ try{ const c = new (window.AudioContext||window.webkitAudioContext)(),
   o = c.createOscillator(), g = c.createGain(); o.connect(g); g.connect(c.destination);
   o.frequency.value = f; g.gain.value = .15; o.start(); o.stop(c.currentTime + .12); }catch(e){} }
-const setMsg = (t,c) => { $('msg').textContent = t; $('msg').className = c || ''; };
+/* 打刻の結果は通常は打刻タブの #msg に出すが、記録タブから追加したときは
+   そちらに見えないので、一時的に宛先を差し替える */
+let msgTo = 'msg';
+const setMsg = (t,c) => {
+  const el = $(msgTo);
+  el.textContent = t;
+  el.className = (msgTo === 'msg' ? '' : 'note m2 ') + (c || '');
+};
 const push = o => { events.push(Object.assign({id: uid7() + Date.now().toString(36)}, o)); saveEv(); };
 
 /* 進行中の作業に、あとから社員/案件を書き込む。
@@ -437,14 +465,20 @@ function punch(rawUid, ts = Date.now(), src = 'nfc'){
   }
   const last = events.filter(e => e.card === u).pop();
   if(last && Math.abs(ts - last.ts) < DEBOUNCE){ beep(320); setMsg('連続読み取りのため無視しました', 'err'); return; }
+  apply(c.kind, c.ref, ts, src, u);
+}
 
+/* カードから来た打刻も手動の打刻も、ここから先はまったく同じに扱う。
+   kind は employee|project|process|break、ref はマスタの id。 */
+function apply(kind, ref, ts, src, card){
+  const c = {kind, ref};
   const ctx = context(ts);
 
   const emp = ctx.emp || UNSET;
 
   if(c.kind === 'employee'){
     const n = backfillUnset('emp', c.ref);      // 未設定で走っている作業を引き取る
-    push({ts, type:'employee', emp:c.ref, proj:null, proc:null, src, card:u});
+    push({ts, type:'employee', emp:c.ref, proj:null, proc:null, src, card});
     beep(660);
     setMsg(n ? `「${empName(c.ref)}」に紐づけました(${n}件)` : `社員: 「${empName(c.ref)}」に切替`, 'ok');
     return void after();
@@ -452,7 +486,7 @@ function punch(rawUid, ts = Date.now(), src = 'nfc'){
   if(c.kind === 'project'){
     if(!c.ref){ beep(320); setMsg('この案件カードは割り当て未設定です。マスタで案件を選んでください', 'err'); return; }
     const n = backfillUnset('proj', c.ref);
-    push({ts, type:'project', emp, proj:c.ref, proc:null, src, card:u});
+    push({ts, type:'project', emp, proj:c.ref, proc:null, src, card});
     beep(660);
     setMsg(n ? `「${projName(c.ref)}」に紐づけました(${n}件)` : `案件: 「${projName(c.ref)}」に切替`, 'ok');
     return void after();
@@ -463,7 +497,7 @@ function punch(rawUid, ts = Date.now(), src = 'nfc'){
 
   if(c.kind === 'break'){
     if(!st.working){ beep(320); setMsg('作業中ではないため休憩打刻は記録しません', 'err'); return; }
-    push({ts, type:'break', emp, proj:st.proj, proc:st.proc, src, card:u});
+    push({ts, type:'break', emp, proj:st.proj, proc:st.proc, src, card});
     beep(880); setMsg(st.onBreak ? '休憩おわり・作業再開' : '休憩はじめ', 'ok'); return void after();
   }
 
@@ -474,16 +508,63 @@ function punch(rawUid, ts = Date.now(), src = 'nfc'){
   if(!st.working) m = `「${procName(c.ref)}」開始`;
   else if(st.proc === c.ref && st.proj === proj) m = st.onBreak ? `休憩おわり・「${procName(c.ref)}」再開` : `「${procName(c.ref)}」終了`;
   else m = `「${procName(st.proc)}」終了 → 「${procName(c.ref)}」開始`;
-  push({ts, type:'process', emp, proj, proc:c.ref, src, card:u});
+  push({ts, type:'process', emp, proj, proc:c.ref, src, card});
   const lack = [emp ? null : '社員', proj ? null : '案件'].filter(Boolean);
   if(lack.length){
     beep(440); setTimeout(() => beep(440), 150);       // 低音2回で気づかせる
-    setMsg(`${m} — ${lack.join('と')}カードもかざしてください`, 'err');
+    const how = src === 'manual' ? 'も打刻してください' : 'カードもかざしてください';
+    setMsg(`${m} — ${lack.join('と')}${how}`, 'err');
   }else{
     beep(880); setMsg(m, 'ok');
   }
   after();
 }
+/* ---- 手動打刻(カードを使わない) ---- */
+const KIND_FIELD = {employee:'emp', project:'proj', process:'proc'};
+
+function refOptions(kind){
+  if(kind === 'break') return '<option value="">休憩</option>';
+  const src = kind === 'employee' ? employees : kind === 'project' ? projects : processes;
+  const name = kind === 'employee' ? empName : kind === 'project' ? projName : procName;
+  const ent = Object.keys(src);
+  if(!ent.length) return '<option value="">(マスタが空です)</option>';
+  return ent.map(id => `<option value="${esc(id)}">${esc(name(id))}</option>`).join('');
+}
+
+/* 選択は描画ごとに作り直すので、種別ごとに覚えておかないと毎回先頭に戻る */
+const pickSel = {};
+function renderPick(kindId, refId){
+  const k = $(kindId).value, el = $(refId);
+  el.innerHTML = refOptions(k);
+  const key = kindId + ':' + k, keep = pickSel[key];
+  if(keep && el.querySelector(`option[value="${keep}"]`)) el.value = keep;
+  el.disabled = (k === 'break');
+}
+function bindPick(kindId, refId){
+  $(kindId).onchange = () => renderPick(kindId, refId);
+  $(refId).onchange = () => { pickSel[kindId + ':' + $(kindId).value] = $(refId).value; };
+}
+
+/* out を渡すと、結果メッセージをそこに出す(記録タブからの追加用) */
+function doManual(kindId, refId, ts, out){
+  const kind = $(kindId).value;
+  const ref = kind === 'break' ? null : $(refId).value;
+  msgTo = out || 'msg';
+  try{
+    if(kind !== 'break' && !ref){
+      setMsg('先に「マスタ」タブで追加してください', 'err'); return;
+    }
+    // ボタンの二度押しを弾く。同じ対象が8秒以内にあれば打刻しない
+    const f = KIND_FIELD[kind];
+    const dup = events.some(e => e.type === kind && Math.abs(ts - e.ts) < DEBOUNCE
+                                 && (kind === 'break' || e[f] === ref));
+    if(dup){ beep(320); setMsg('同じ打刻が直前にあります。二度押しとみなして記録しませんでした', 'err'); return; }
+    apply(kind, ref, ts, 'manual', '');
+  } finally {
+    msgTo = 'msg';
+  }
+}
+
 function after(){
   if(navigator.vibrate) navigator.vibrate(60);
   $('reg').style.display = 'none'; renderAll();
@@ -504,7 +585,8 @@ function renderPunch(){
   $('ctxProj').className = 'v' + (ctx.proj ? '' : ' none');
 
   const {states} = buildSessions(events);
-  const st = ctx.emp ? (states[ctx.emp] ?? {working:false}) : {working:false};
+  // 社員がまだ決まっていなくても、未設定のまま走っている作業は動いて見せる
+  const st = states[ctx.emp || UNSET] ?? {working:false};
   const p = $('state'); sinceTs = st.since; brkTs = st.brkSince;
   if(!st.working){ p.className = ''; $('procName').textContent = '待機中'; $('stateProj').textContent = ''; $('elapsed').textContent = ''; }
   else {
@@ -626,13 +708,6 @@ function renderSummary(){
     `<li>${dkey(s.start).slice(5)} ${hm(s.start)}〜 ${esc(empName(s.emp))}「${esc(procName(s.proc))}」(${esc(projName(s.proj))})が終了していません</li>`).join('');
 }
 
-function cardOptions(){
-  return Object.entries(cards).map(([u,c]) => {
-    const n = c.kind === 'employee' ? empName(c.ref) : c.kind === 'project' ? projName(c.ref)
-            : c.kind === 'break' ? '休憩' : procName(c.ref);
-    return `<option value="${esc(u)}">${esc(n)}</option>`;
-  }).join('');
-}
 function renderLog(){
   const d = $('logDate').value || dkey(Date.now());
   $('logDate').value = d;
@@ -643,7 +718,7 @@ function renderLog(){
       <td>${esc(labelOf(e))}</td>
       <td><button class="del" onclick="delEvent('${e.id}')">削除</button></td></tr>`).join('')
       || '<tr><td colspan="4" class="note">この日の記録はありません</td></tr>');
-  $('addCard').innerHTML = cardOptions(); $('mCard').innerHTML = cardOptions();
+  renderPick('aKind', 'aRef');
   if(!$('addTs').value) $('addTs').value = d + 'T12:00';
   const days = new Set(events.map(e => dkey(e.ts))).size;
   const unsent = events.filter(e => !sync.sentIds.includes(e.id)).length;
@@ -691,7 +766,8 @@ function renderMaster(){
           <button class="del" onclick="delMaster('proc','${id}')">削除</button></td></tr>`).join('')
       || '<tr><td colspan="2" class="note">工程がありません</td></tr>');
 }
-function renderAll(){ renderPunch(); renderSummary(); renderLog(); renderMaster(); renderSyncState(); }
+function renderAll(){ renderPunch(); renderSummary(); renderLog(); renderMaster(); renderSyncState();
+  renderPick('mKind', 'mRef'); }
 
 /* ================= 操作 ================= */
 window.delEvent = id => { if(!confirm('この打刻を削除しますか?')) return;
@@ -736,11 +812,24 @@ $('regSave').onclick = () => {
   setMsg('登録しました。もう一度かざすと打刻されます', 'ok');
   pendingUid = null; renderAll();
 };
-$('manualBtn').onclick = () => { const s = $('manualSec'); s.style.display = s.style.display === 'none' ? 'block' : 'none'; };
-$('mNow').onclick = () => { if($('mCard').value) punch($('mCard').value, Date.now(), 'manual'); };
+$('manualBtn').onclick = () => {
+  const s = $('manualSec');
+  const open = s.style.display === 'none';
+  s.style.display = open ? 'block' : 'none';
+  if(open) renderPick('mKind', 'mRef');
+};
+bindPick('mKind', 'mRef');
+bindPick('aKind', 'aRef');
+$('mNow').onclick = () => doManual('mKind', 'mRef', Date.now());
+$('mAt').onclick = () => {
+  const v = $('mTs').value;
+  if(!v){ setMsg('時刻を入れてください', 'err'); return; }
+  doManual('mKind', 'mRef', new Date(v).getTime());
+};
 $('addBtn').onclick = () => {
-  const u = $('addCard').value, v = $('addTs').value; if(!u || !v) return;
-  punch(u, new Date(v).getTime(), 'manual');
+  const v = $('addTs').value;
+  if(!v){ $('addMsg').textContent = '時刻を入れてください'; $('addMsg').className = 'note m2 err'; return; }
+  doManual('aKind', 'aRef', new Date(v).getTime(), 'addMsg');
 };
 $('logShow').onclick = renderLog;
 $('npAdd').onclick = () => { const n = $('npName').value.trim(); if(!n) return;
@@ -984,7 +1073,7 @@ $('impFile').onchange = async e => {
 };
 
 /* ================= 起動 ================= */
-const APP_VERSION = 'v7';   // sw.js の const C と揃えること
+const APP_VERSION = 'v8';   // sw.js の const C と揃えること
 $('storeInfo').textContent = APP_VERSION + ' · ' + (persistent() ? '端末内に保存' : '保存できない環境');
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 $('logDate').value = dkey(Date.now());
